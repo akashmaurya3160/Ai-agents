@@ -1,0 +1,588 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  aad-lab - two AI agents sharing one IAM role (EC2 support reviewer on Bedrock Nova Lite,
+  ECS Fargate inventory planner on NVIDIA Mistral Large 4) with CloudTrail, Route 53 Resolver
+  query logs and VPC Flow Logs, for AuthSec workload-attribution tests.
+
+Parameters:
+  DeployCompute:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: EC2 instance + ECS service; deploy.ps1 sets true once the lab-v2 image is in ECR
+  EcsDesiredCount:
+    Type: Number
+    Default: 1
+    AllowedValues: [0, 1]
+  TrailLogging:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: start/stop-lab.ps1 toggle this so management events are only copied while the lab runs
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  LabInterval:
+    Type: Number
+    Default: 120
+  NightlyStopCron:
+    Type: String
+    Default: "cron(0 21 * * ? *)"
+
+Conditions:
+  HasCompute: !Equals [!Ref DeployCompute, "true"]
+  TrailOn: !Equals [!Ref TrailLogging, "true"]
+
+Resources:
+  # ---------------- Network: test VPC, public subnet, no inbound ----------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.43.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: aad-lab-vpc }]
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw }
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.43.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: aad-lab-public }]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: { RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw }
+  SubnetRta:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable }
+  WorkloadSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: aad-lab workloads - outbound HTTPS only, no inbound
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: aad-lab-workloads }]
+
+  # ---------------- Data ----------------
+  LabBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "aad-lab-test-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 } }]
+      PublicAccessBlockConfiguration:
+        { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      LifecycleConfiguration:
+        Rules: [{ Id: expire-reports, Status: Enabled, Prefix: aad-lab/reports/, ExpirationInDays: 30 }]
+  CasesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: aad-lab-cases
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+  Ecr:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: aad-lab-agent
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"keep 2","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":2},"action":{"type":"expire"}}]}'
+  NvidiaSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: aad-lab/nvidia-api-key
+      Description: Raw NVIDIA API key (value set by deploy.ps1, never in the template)
+
+  # ---------------- Log groups ----------------
+  TrailLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: aad-test-cloudtrail, RetentionInDays: 7 }
+  DnsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: aad-test-dns, RetentionInDays: 7 }
+  FlowLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: aad-test-vpc-flows, RetentionInDays: 7 }
+  Ec2AppLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aad-lab/apps/ec2, RetentionInDays: 7 }
+  EcsAppLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aad-lab/apps/ecs, RetentionInDays: 7 }
+  BuildLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/codebuild/aad-lab-agent-build, RetentionInDays: 7 }
+
+  # ---------------- CloudTrail aad-test-trail ----------------
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "aad-lab-trail-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      LifecycleConfiguration:
+        Rules: [{ Id: expire, Status: Enabled, ExpirationInDays: 14 }]
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals: { "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/aad-test-trail" }
+          - Sid: Write
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub "${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                "s3:x-amz-acl": bucket-owner-full-control
+                "aws:SourceArn": !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/aad-test-trail"
+  TrailToCwRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: aad-lab-cloudtrail-delivery-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" } }
+      Policies:
+        - PolicyName: cw
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt TrailLogs.Arn
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: aad-test-trail
+      S3BucketName: !Ref TrailBucket
+      IsLogging: !If [TrailOn, true, false]
+      IsMultiRegionTrail: false
+      IncludeGlobalServiceEvents: false
+      CloudWatchLogsLogGroupArn: !GetAtt TrailLogs.Arn
+      CloudWatchLogsRoleArn: !GetAtt TrailToCwRole.Arn
+      AdvancedEventSelectors:
+        # Bedrock Converse/InvokeModel are management events; management selectors can't be
+        # narrowed to one service, so the trail only logs while the lab runs (start/stop-lab.ps1).
+        - Name: Management events (read and write)
+          FieldSelectors: [{ Field: eventCategory, Equals: [Management] }]
+        - Name: Lab S3 objects
+          FieldSelectors:
+            - { Field: eventCategory, Equals: [Data] }
+            - { Field: resources.type, Equals: ["AWS::S3::Object"] }
+            - { Field: resources.ARN, StartsWith: [!Sub "${LabBucket.Arn}/aad-lab/"] }
+        - Name: Lab DynamoDB table
+          FieldSelectors:
+            - { Field: eventCategory, Equals: [Data] }
+            - { Field: resources.type, Equals: ["AWS::DynamoDB::Table"] }
+            - { Field: resources.ARN, Equals: [!GetAtt CasesTable.Arn] }
+
+  # ---------------- Route 53 Resolver query logging + VPC Flow Logs ----------------
+  DnsLogConfig:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfig
+    Properties: { Name: aad-test-dns, DestinationArn: !GetAtt DnsLogs.Arn }
+  DnsLogAssoc:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfigAssociation
+    Properties: { ResolverQueryLogConfigId: !Ref DnsLogConfig, ResourceId: !Ref Vpc }
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: aad-lab-flow-log-delivery-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" } }
+      Policies:
+        - PolicyName: cw
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogGroups, logs:DescribeLogStreams]
+                Resource: [!GetAtt FlowLogs.Arn, !Sub "${FlowLogs.Arn}:*"]
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref Vpc
+      TrafficType: ALL
+      MaxAggregationInterval: 60
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogs
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+
+  # ---------------- IAM: ONE shared workload role for both agents ----------------
+  SharedWorkloadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: AadLabSharedWorkloadRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:*" }
+      Policies:
+        - PolicyName: aad-lab-workload
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/amazon.nova-lite-v1:0"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource: !GetAtt CasesTable.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${LabBucket.Arn}/aad-lab/*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !GetAtt Ecr.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${Ec2AppLogs}:log-stream:*"
+  SharedInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: AadLabSharedWorkloadRole
+      Roles: [!Ref SharedWorkloadRole]
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ecsTaskExecutionRole
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-nvidia-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref NvidiaSecret
+
+  # ---------------- CodeBuild: builds and pushes aad-lab-agent:lab-v2 ----------------
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: aad-lab-codebuild-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" } }
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub "${LabBucket.Arn}/build/*"
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${BuildLogs}:log-stream:*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart,
+                         ecr:CompleteLayerUpload, ecr:PutImage, ecr:BatchGetImage]
+                Resource: !GetAtt Ecr.Arn
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: aad-lab-agent-build
+      ServiceRole: !GetAtt BuildRole.Arn
+      Source:
+        Type: S3
+        Location: !Sub "${LabBucket}/build/aws-agent-lab.zip"
+      Artifacts: { Type: NO_ARTIFACTS }
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: AWS_ACCOUNT_ID, Type: PLAINTEXT, Value: !Ref "AWS::AccountId" }
+      LogsConfig:
+        CloudWatchLogs: { Status: ENABLED, GroupName: !Ref BuildLogs }
+      TimeoutInMinutes: 20
+
+  # ---------------- EC2 support reviewer ----------------
+  Instance:
+    Type: AWS::EC2::Instance
+    Condition: HasCompute
+    DependsOn: [DefaultRoute, SubnetRta, DnsLogAssoc, VpcFlowLog]
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref SharedInstanceProfile
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref WorkloadSg]
+      MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 1 }
+      CreditSpecification: { CPUCredits: standard }
+      PropagateTagsToVolumeOnCreation: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, DeleteOnTermination: true }
+      Tags: [{ Key: Name, Value: aad-lab-support-reviewer }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+
+          region=${AWS::Region}
+          bucket=${LabBucket}
+          registry=${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com
+          image=$registry/aad-lab-agent:lab-v2
+
+          dnf install -y docker
+          if ! command -v aws >/dev/null; then
+            dnf install -y awscli-2
+          fi
+          systemctl enable --now docker
+
+          for attempt in {1..6}; do
+            if aws ecr get-login-password --region "$region" |
+              docker login --username AWS --password-stdin "$registry" &&
+              docker pull "$image"; then
+              break
+            fi
+            if [[ "$attempt" == 6 ]]; then
+              exit 1
+            fi
+            sleep 15
+          done
+
+          # Host networking lets the container use IMDSv2 with the instance hop limit of 1.
+          docker run --detach --restart unless-stopped --name aad-lab-agent --network host \
+            --log-driver awslogs \
+            --log-opt "awslogs-region=$region" \
+            --log-opt awslogs-group=${Ec2AppLogs} \
+            --env "AWS_REGION=$region" \
+            --env "LAB_BUCKET=$bucket" \
+            --env LAB_TABLE=${CasesTable} \
+            --env LAB_WORKLOAD=ec2 \
+            --env LAB_INTERVAL=${LabInterval} \
+            "$image"
+
+  # ---------------- ECS Fargate inventory planner ----------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties: { ClusterName: aad-lab-cluster }
+  TaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: aad-lab-agent
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform: { OperatingSystemFamily: LINUX, CpuArchitecture: X86_64 }
+      TaskRoleArn: !GetAtt SharedWorkloadRole.Arn
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: aad-lab-agent
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${Ecr}:lab-v2"
+          Essential: true
+          Environment:
+            - { Name: AWS_REGION, Value: !Ref "AWS::Region" }
+            - { Name: LAB_BUCKET, Value: !Ref LabBucket }
+            - { Name: LAB_TABLE, Value: !Ref CasesTable }
+            - { Name: LAB_WORKLOAD, Value: ecs }
+            - { Name: LAB_INTERVAL, Value: !Ref LabInterval }
+          Secrets:
+            - { Name: NVIDIA_API_KEY, ValueFrom: !Ref NvidiaSecret }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref EcsAppLogs
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: fargate
+  Service:
+    Type: AWS::ECS::Service
+    Condition: HasCompute
+    DependsOn: [DefaultRoute, SubnetRta, DnsLogAssoc, VpcFlowLog]
+    Properties:
+      ServiceName: aad-lab-inventory-planner
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDef
+      LaunchType: FARGATE
+      DesiredCount: !Ref EcsDesiredCount
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: [!Ref Subnet]
+          SecurityGroups: [!Ref WorkloadSg]
+          AssignPublicIp: ENABLED
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker: { Enable: true, Rollback: false }
+
+  # ---------------- Verification helpers ----------------
+  QSessions:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: aad-lab/shared-role-sessions
+      LogGroupNames: [!Ref TrailLogs]
+      QueryString: |
+        fields @timestamp, eventName, userIdentity.arn, sourceIPAddress
+        | filter userIdentity.sessionContext.sessionIssuer.userName = "AadLabSharedWorkloadRole"
+        | filter eventName in ["Converse", "InvokeModel", "GetItem", "GetObject", "PutObject", "UpdateItem"]
+        | stats count(*) as calls by userIdentity.arn, eventName
+        | sort userIdentity.arn asc
+  QAppEvents:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: aad-lab/app-events
+      LogGroupNames: [!Ref Ec2AppLogs, !Ref EcsAppLogs]
+      QueryString: |
+        fields @timestamp, workload, event, run_id, case_id, object_key, item_id, decision, recommended_quantity, error
+        | filter event in ["review_saved", "inventory_decision_saved", "model_corrected", "run_error"]
+        | sort @timestamp desc
+        | limit 100
+  QNvidiaDns:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: aad-lab/nvidia-dns
+      LogGroupNames: [!Ref DnsLogs]
+      QueryString: |
+        fields @timestamp, query_name, srcaddr, srcids.instance
+        | filter query_name like /nvidia|bedrock|dynamodb|s3/
+        | stats count(*) as lookups by query_name, srcaddr
+        | sort lookups desc
+  QFlows443:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: aad-lab/flows-443
+      LogGroupNames: [!Ref FlowLogs]
+      QueryString: |
+        filter dstPort = 443 and action = "ACCEPT"
+        | stats count(*) as flows, sum(bytes) as total_bytes by interfaceId, srcAddr
+        | sort flows desc
+
+  # ---------------- Cost guards ----------------
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: aad-lab-scheduler-stop-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" } }
+      Policies:
+        - PolicyName: stop-lab
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:StopInstances
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition: { StringEquals: { "aws:ResourceTag/aws:cloudformation:stack-name": !Ref "AWS::StackName" } }
+              - Effect: Allow
+                Action: ecs:UpdateService
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/aad-lab-cluster/aad-lab-inventory-planner"
+              - Effect: Allow
+                Action: cloudtrail:StopLogging
+                Resource: !Sub "arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/aad-test-trail"
+  NightlyStopVm:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasCompute
+    Properties:
+      Name: aad-lab-nightly-stop-vm
+      ScheduleExpression: !Ref NightlyStopCron
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ec2:stopInstances
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"InstanceIds":["${Instance}"]}'
+  NightlyStopEcs:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasCompute
+    Properties:
+      Name: aad-lab-nightly-stop-ecs
+      ScheduleExpression: !Ref NightlyStopCron
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:updateService
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"Cluster":"aad-lab-cluster","Service":"aad-lab-inventory-planner","DesiredCount":0}'
+  NightlyStopTrail:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: aad-lab-nightly-stop-trail
+      ScheduleExpression: !Ref NightlyStopCron
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:cloudtrail:stopLogging
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"Name":"aad-test-trail"}'
+
+Outputs:
+  Bucket: { Value: !Ref LabBucket }
+  Table: { Value: !Ref CasesTable }
+  EcrUri: { Value: !GetAtt Ecr.RepositoryUri }
+  SecretArn: { Value: !Ref NvidiaSecret }
+  BuildProject: { Value: !Ref BuildProject }
+  Cluster: { Value: !Ref Cluster }
+  ServiceName: { Value: aad-lab-inventory-planner }
+  InstanceId: { Condition: HasCompute, Value: !Ref Instance }
+  SharedRoleArn: { Value: !GetAtt SharedWorkloadRole.Arn }
+  SchedulerRoleArn: { Value: !GetAtt SchedulerRole.Arn }
+  VpcId: { Value: !Ref Vpc }
+  SubnetId: { Value: !Ref Subnet }
